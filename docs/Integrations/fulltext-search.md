@@ -58,9 +58,107 @@ Elk document dat als hit terugkomt draagt een verwijzing naar de bijbehorende pu
 
 Zo kan een zoekpagina één lijst tonen en per resultaat correct doorlinken naar de publicatie waar het document bijhoort. Documenten die geen geldige `publication`-verwijzing hebben (`id` + `slug`) verschijnen niet in de resultaten.
 
-**Wat wordt doorzocht:** de metadata van publicaties én documenten — dus titels, samenvattingen, bestandsnamen, MIME-types en overige tekst-velden op het schema. **De inhoud van PDF- of DOCX-bestanden zelf wordt (nog) niet meegenomen** — zie [Wat komt er nog](#wat-komt-er-nog) hieronder.
+**Wat wordt doorzocht:** standaard de metadata van publicaties én documenten — dus titels, samenvattingen, bestandsnamen, MIME-types en overige tekst-velden op het schema. **De inhoud van PDF- of DOCX-bestanden** wordt optioneel meegenomen door `_content=true` aan de query toe te voegen — zie [Zoeken in bestandsinhoud](#zoeken-in-bestandsinhoud-content-search) hieronder.
 
 > **Vorm van `@self.schema` verschilt per endpoint:** endpoint 2 geeft de slug (`"publication"` / `"document"`), endpoint 1 geeft het numerieke schema-ID als string (`"15"`, `"16"`). Bouw je één card-renderer voor beide endpoints? Normaliseer dan aan de client-kant.
+
+### Catalogus-scope
+
+De scope van endpoint 2 wordt afgeleid uit het **catalogus-model**. Elke catalogus declareert welke registers en schemas hij ontsluit; endpoint 2 doorzoekt élk schema in élke catalogus die de caller mag zien — niet alleen `publication` en `document`, ook eventuele extensies zoals `besluit`, `verzoek` of `dataset`.
+
+Twee query-parameters bepalen welk deel van dat scope wordt geraakt:
+
+| Parameter | Effect |
+|---|---|
+| geen parameter | Standaard: unie van álle catalogi met `listed: true` én `published` in het verleden |
+| `_catalog=<slug>` | Beperk tot één catalogus (single slug) |
+| `_catalogi[]=<slug>&_catalogi[]=<slug>` | Beperk tot een unie van meerdere catalogi (met dedup) |
+
+```http
+GET https://openwoo.commonground.nu/apps/opencatalogi/api/search
+    ?_search=verzoek
+    &_catalog=gemeente-nijmegen
+```
+
+```http
+GET https://openwoo.commonground.nu/apps/opencatalogi/api/search
+    ?_search=verzoek
+    &_catalogi[]=gemeente-nijmegen
+    &_catalogi[]=gemeente-arnhem
+```
+
+Onbekende slugs leveren `HTTP 200` met `"total": 0` op — geen 404, zodat clients die de UI-lijst dynamisch samenstellen niet hoeven te branchen op error-shape. Een `_catalog` die naar een ongepubliceerde catalogus wijst gedraagt zich hetzelfde als een onbekende slug — vanuit de caller niet te onderscheiden van een niet-bestaande slug.
+
+**Scope kan NIET worden verbreed** door de client. Parameters die scope zouden oprekken — `_schema`, `_registers`, `fq` — worden aan de server-side gestript en genegeerd. Zichtbaarheid wordt in SQL afgedwongen door de RBAC-regels op elk schema.
+
+### Zichtbaarheid — anoniem versus ingelogd
+
+Zichtbaarheid wordt bepaald door de `authorization`-regels op elk schema in OpenRegister: de `read`-regels leggen per rol vast wat zichtbaar is, en `authorization.inheritFromPublic` bepaalt of ingelogde gebruikers de publieke regels erven. Een client kan dit niet via query-parameters beïnvloeden.
+
+- **Anoniem** — alleen publicaties en documenten waarvan `publicationDate` in het verleden ligt en `depublicationDate` in de toekomst ligt of ontbreekt.
+- **Ingelogd** — ziet op endpoint 2 hetzelfde als anoniem. Endpoint 2 evalueert de zichtbaarheid altijd als een anonieme aanroep, ook als er een sessie meekomt.
+
+:::note `total` en `facets` bij zoeken in bestandsinhoud
+`total` is het aantal unieke objecten dat je krijgt als je doorpagineert tot het einde, en het is op elke pagina hetzelfde getal. Meerdere treffers op hetzelfde object, zoals een titel-match plus tekstfragmenten uit een bijlage, tellen één keer.
+
+`facets` beschrijven alleen de treffers op metadata. Een object dat alleen via de tekst van een bijlage gevonden wordt, staat wel in `results` en telt mee in `total`, maar niet in de buckets van `facets`.
+:::
+
+Wil je expliciet concepten of gedepubliceerde items zien als beheerder? Gebruik daarvoor endpoint 1 (`/api/publications` — honoreert sessie-rechten expliciet en blijft dat gedrag houden) of de OpenRegister-object-API direct.
+
+## Zoeken in bestandsinhoud (content-search)
+
+Endpoint 2 kan optioneel ook zoeken in de **inhoud** van bijgehangen documenten — de tekst uit PDF-, DOCX-, XLSX- en andere ondersteunde bestandsformaten. Dit is een **opt-in via `_content=true`**:
+
+```
+GET https://openwoo.commonground.nu/apps/opencatalogi/api/search?_search=<query>&_content=true
+```
+
+Zonder `_content=true` blijft het gedrag ongewijzigd (metadata-only). Met de flag worden documenten waarvan de body-tekst matcht toegevoegd aan het resultaat — dezelfde platte envelope, dezelfde `@self.schema`-discriminator, geen extra response-velden.
+
+**Hoe het werkt:** OpenRegister extraheert de tekst uit elke document-upload via zijn eigen text-extractie-pipeline en indexeert de resulterende chunks. Endpoint 2 forward `_content=true` als `_content_search=true` naar OpenRegister; de matchende chunks worden terug-gemapt naar het bijbehorende document-object. OpenCatalogi doet zelf geen extractie of indexering.
+
+**Gedrag:**
+
+- **Dedup** — een document dat zowel op metadata (titel, samenvatting) als op body-tekst matcht verschijnt éénmalig in de resultaten.
+- **Zichtbaarheid** — dezelfde zichtbaarheidsregel als de metadata-only variant: een document verschijnt alleen als de gelinkte publicatie op dit moment gepubliceerd is (`publicationDate` in het verleden, geen `depublicationDate` of één die nog in de toekomst ligt).
+- **Extractie loopt standaard asynchroon** — dat is ook de aanbevolen instelling. Vlak na upload kan een document daardoor nog niet doorzoekbaar zijn omdat de indexeer-job nog niet gedraaid heeft; retry na ~5 minuten. Draait een omgeving synchroon — verplicht op Nextcloud 33 en ouder, zie [Beheer — extractie aanzetten](#beheer-extractie) — dan is die wachttijd er niet, maar duurt de upload zelf langer.
+- **Ranking database-afhankelijk** — content-search draait op OR's PostgreSQL `tsvector` GIN-index (met `ts_rank`-scoring). Op MariaDB werkt de wire ook maar zonder ranking — een `LIKE`-fallback levert dezelfde matches, alleen ongesorteerd.
+
+**Voorbeeld:**
+
+```http
+GET https://openwoo.commonground.nu/apps/opencatalogi/api/search
+    ?_search=verzoek
+    &_content=true
+    &_limit=10
+```
+
+Retourneert publicaties én documenten waarvan óf metadata óf body-tekst "verzoek" bevat.
+
+### Beheer — extractie aanzetten en bestaande bestanden bijwerken {#beheer-extractie}
+
+Zoeken in bestandsinhoud werkt alleen als OpenRegister de tekst uit de bijlagen daadwerkelijk heeft geëxtraheerd.
+
+De standaard en de aanbeveling is **`Background Job`**: de extractie draait dan asynchroon, buiten het upload-verzoek om. Op **Nextcloud 34 en nieuwer** kun je die instelling gewoon laten staan.
+
+**Uitzondering voor Nextcloud 33 en ouder.** Daar draaien `Background Job` en `Cron Job` de extractie in een achtergrondtaak zonder ingelogde gebruiker, waardoor het bestand niet gevonden wordt en er stilzwijgend niets geëxtraheerd wordt. Zet op die omgevingen — waaronder op dit moment `openwoo.commonground.nu` — *Instellingen → Beheer → Open Register → Text Extraction* → **Extraction Mode** op **Immediate**. De extractie draait dan binnen het upload-verzoek zelf, wat bij grote bestanden een tragere upload geeft. Op Nextcloud 34 en nieuwer geldt de uitzondering niet en volstaat `Background Job`.
+
+**Bestaande bestanden bijwerken.** De extractie wordt alleen aangeroepen bij het aanmaken of wijzigen van een bestand. Bijlagen die al bestonden voordat de instelling goed stond, worden dus niet met terugwerkende kracht opgepakt. Draai daarvoor eenmalig, als beheerder:
+
+```http
+POST https://openwoo.commonground.nu/apps/openregister/api/files/extract?limit=5000
+```
+
+Het antwoord bevat `processed`, `failed` en `total`. Herhaal de aanroep tot `processed` op `0` staat — dan zijn alle bereikbare bestanden verwerkt. Een enkel bestand bijwerken kan ook:
+
+```http
+POST https://openwoo.commonground.nu/apps/openregister/api/files/{fileId}/extract?forceReExtract=true
+```
+
+:::note Versies op de WOO-omgevingen
+De `_content`-parameter zelf bestaat al sinds OpenCatalogi `1.0.9`. Wat de WOO-omgevingen daarnaast nodig hadden is de hotfix **`1.0.9-woo-2`**: zonder de catalogus-scope-correctie daarin gaf `/api/search` op deze meervoudige register-inrichting stilzwijgend nul resultaten, ongeacht `_content`. Alleen OpenCatalogi heeft die hotfix nodig; OpenRegister draait de reguliere `1.1.5`.
+:::
 
 ## Query-vorm & gedrag
 
@@ -70,29 +168,29 @@ De volgende regels gelden voor beide endpoints:
 |---|---|
 | `_search=verzoek` | Matcht "verzoek", "verzoeken", "Woo-verzoek", "aanvraagverzoeken" — substring op `title`/`summary`/`description` en overige tekst-velden |
 | `_search=verzoek vergunning` | Wordt als één string behandeld, **niet** als "beide woorden" |
-| `_search="evenement vergunning"` | Quotes zijn onderdeel van de match — geen phrase-operator |
+| `_search="verzoek besluit"` | Quotes zijn onderdeel van de match — geen phrase-operator |
 | `_search=verzoek OR klacht` | `OR` is gewone tekst, geen operator |
-| `_search=evenem*` | `*` is gewone tekst; zonder `*` matcht al "evenement", "evenementen", "evenementenvergunning" |
+| `_search=verzo*` | `*` is gewone tekst; zonder `*` matcht al "verzoek", "verzoeken", "Woo-verzoek" |
 | `_search=verzoek~` | `~` is gewone tekst, geen fuzzy-operator |
 
 **Wat wél klopt:**
 
 - **Case-insensitive** — `verzoek` matcht `Verzoek`, `VERZOEK`.
-- **Substring-match** — `_search=enem` matcht `evenement`, `bedrijvenemissies`.
-- **Combineerbaar met filters** — `?_search=verzoek&publicatiedatum[gte]=2026-01-01&_limit=20&_order[publicatiedatum]=desc` werkt zoals verwacht.
+- **Substring-match** — `_search=erzo` matcht `verzoek`, `Woo-verzoek`.
+- **Combineerbaar met filters** — `?_search=verzoek&publicationDate[gte]=2026-01-01&_limit=20&_order[publicationDate]=desc` werkt zoals verwacht.
 
 **Praktische tips voor consumenten:**
 
 - Wil de gebruiker "beide woorden" matchen? Splits de query client-side of laat de UI meerdere zoektermen aanbieden — server-side ondersteunt dit niet.
 - Voor "lijkt op"-zoeken (typo-tolerantie): zie [Fuzzy search](#fuzzy-search).
-- Voor filtering op categorie of datum: gebruik echte query-parameters (`@self[schema]=<id>`, `publicatiedatum[gte]=…`) náást `_search`.
+- Voor filtering op categorie of datum: gebruik echte query-parameters (`@self[schema]=<id>`, `publicationDate[gte]=…`) náást `_search`.
 
 ## Fuzzy search
 
 Voor typo-tolerantie is er een aparte parameter `_fuzzy=true`:
 
 ```
-GET https://openwoo.commonground.nu/apps/opencatalogi/api/publications?_search=evenemnt&_fuzzy=true
+GET https://openwoo.commonground.nu/apps/opencatalogi/api/publications?_search=Demonstartie&_fuzzy=true
 ```
 
 Voegt een trigram-similariteit toe op het naamveld van elk object. Een rij komt terug als óf de gewone substring-match slaagt óf de naam voldoende lijkt op de zoekterm. Elke hit krijgt een `@self.relevance`-veld (geheel getal 0–100) — de score is de trigram-similariteit tussen zoekterm en het naamveld, dus zelfs een exacte substring-match kan een lagere score krijgen wanneer de zoekterm maar een klein deel van de volledige naam beslaat. Bij een actieve `_search` wordt standaard al op relevance aflopend gesorteerd; wil je expliciet forceren of omdraaien: `_order[_relevance]=desc` of `_order[_relevance]=asc`.
@@ -108,8 +206,8 @@ Beperkingen:
 
 ```http
 GET https://openwoo.commonground.nu/apps/opencatalogi/api/publications
-    ?_search=evenementenvergunning
-    &_order[publicatiedatum]=desc
+    ?_search=verzoek
+    &_order[publicationDate]=desc
     &_limit=10
     &_page=1
 ```
@@ -118,9 +216,9 @@ GET https://openwoo.commonground.nu/apps/opencatalogi/api/publications
 
 ```http
 GET https://openwoo.commonground.nu/apps/opencatalogi/api/publications
-    ?_search=evenementenvergunning
-    &publicatiedatum[gte]=2026-01-01
-    &publicatiedatum[lte]=2026-12-31
+    ?_search=verzoek
+    &publicationDate[gte]=2026-01-01
+    &publicationDate[lte]=2026-12-31
     &_limit=20
 ```
 
@@ -148,7 +246,7 @@ De `buckets` in het `facets`-blok geven per voorkomend schema-ID de count.
 
 ```http
 GET https://openwoo.commonground.nu/apps/opencatalogi/api/search
-    ?_search=evenementenvergunning
+    ?_search=verzoek
     &_limit=10
 ```
 
@@ -158,7 +256,7 @@ Retourneert gemengde resultaten. Onderscheid maken tussen publicaties en documen
 
 ```http
 GET https://openwoo.commonground.nu/apps/opencatalogi/api/publications
-    ?_search=evenem
+    ?_search=verzo
     &_limit=5
     &_unset=attachments,beschrijving,bevindingen,conclusies
 ```
@@ -169,7 +267,7 @@ GET https://openwoo.commonground.nu/apps/opencatalogi/api/publications
 
 ```http
 GET https://openwoo.commonground.nu/apps/opencatalogi/api/publications
-    ?_search=evenemnt
+    ?_search=Demonstartie
     &_fuzzy=true
     &_order[_relevance]=desc
     &_limit=10
@@ -179,11 +277,11 @@ GET https://openwoo.commonground.nu/apps/opencatalogi/api/publications
 
 ```http
 GET https://openwoo.commonground.nu/apps/opencatalogi/api/publications
-    ?_search=evenementenvergunning
+    ?_search=verzoek
     &_facetable=true
     &_facets[@self][schema][type]=terms
-    &_facets[publicatiedatum][type]=date_histogram
-    &_facets[publicatiedatum][interval]=year
+    &_facets[publicationDate][type]=date_histogram
+    &_facets[publicationDate][interval]=year
     &_limit=10
 ```
 
@@ -195,11 +293,11 @@ Response bevat een `facets`-blok met buckets per veld, geschikt voor filter-chec
 |---|---|
 | `_search=verzoek vergunning` geeft minder hits dan verwacht | Wordt als één substring behandeld, niet als twee termen. Splits client-side of laat de UI losse velden aanbieden. |
 | `_search=WOZ` matcht ook losse 'w', 'o', 'z' | Substring-match is letterlijk; korte termen produceren veel false positives. Eis minimaal 3 karakters in de UI. |
-| Inhoud van een PDF-bijlage komt niet terug | De **body** van bestanden wordt nog niet doorzocht — alleen bestandsnaam, MIME en overige metadata. Zie [Wat komt er nog](#wat-komt-er-nog). |
+| Inhoud van een PDF-bijlage komt niet terug | Standaard wordt alleen metadata (bestandsnaam, MIME) doorzocht. Voeg `_content=true` toe aan de query om ook body-tekst mee te nemen — zie [Zoeken in bestandsinhoud](#zoeken-in-bestandsinhoud-content-search). Werkt de flag maar krijg je nog steeds niks? De OR-extractie loopt asynchroon; retry na ~5 min. Blijft het leeg, dan is de tekst waarschijnlijk nooit geëxtraheerd — zie [Beheer — extractie aanzetten](#beheer-extractie). |
 | Document verschijnt niet in `/api/search`-resultaten | Documenten hebben een geldige `publication`-verwijzing met `id` én `slug` nodig om in de envelope te verschijnen. |
 | `_search=café` matcht niet `cafe` | Diacritics-normalisatie is deployment-afhankelijk. Strip diacritics client-side voor consistent gedrag. |
 | Meervouden — `verzoek` vs `verzoeken` | Geen stemming, maar substring helpt: `_search=verzoek` matcht ook `verzoeken`. |
-| `_search="evenement vergunning"` doet niets bijzonders | Quotes zijn geen phrase-delimiter. Strip ze client-side. |
+| `_search="verzoek besluit"` doet niets bijzonders | Quotes zijn geen phrase-delimiter. Strip ze client-side. |
 | Volgorde lijkt willekeurig op pagina 2 | Zonder expliciete sortering is de volgorde niet gegarandeerd. Voeg altijd `&_order[<veld>]=…` toe. |
 
 ## Schrijfacties (POST / PUT / DELETE)
@@ -209,12 +307,6 @@ Anonieme toegang geldt alleen voor lezen. Voor schrijfacties (bijvoorbeeld publi
 ## OpenAPI
 
 De volledige API-specificatie leeft onder [/api/publications/](/api/publications/) en [/api/](/api/). Zie [API-overzicht](../api.md) voor de sync-details.
-
-## Wat komt er nog
-
-Op dit moment doorzoekt endpoint 2 wél de **metadata** van documenten (bestandsnaam, MIME, titel, samenvatting), maar niet de **inhoud** van PDF- en DOCX-bestanden. Die uitbreiding is de volgende stap.
-
-De richting is duidelijk: OpenRegister heeft al een text-extractie-pipeline die de tekst uit PDF-, DOCX- en spreadsheet-bestanden kan halen. Daar wordt op geleund; er komt geen aparte zoekmachine bij. Zodra de content-indexering live staat, verandert de vorm van de resultaten niet — dezelfde platte envelope met `@self.schema`-discriminator, alleen breidt de match-kracht uit naar de bestandsinhoud.
 
 ## Referentie-implementaties
 
